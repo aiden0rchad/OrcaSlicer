@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -3367,4 +3369,29 @@ TEST_CASE("The multi-diameter tower hands a tower-only first layer to the first 
         CAPTURE(tool, tower.at(tool));
         CHECK_THAT(tower.at(tool), Catch::Matchers::WithinRel(job.tower_e[tool], 0.002));
     }
+}
+
+// CI ONLY, not part of any pull request: slices one multi diameter job with tree supports many times with
+// each parallel loop of the tree's drop_nodes() run serially in turn. The fingerprints go to stderr.
+namespace Slic3r { namespace BS { extern std::atomic<int> g_probe_serial_mask; } }
+
+TEST_CASE("CI probe: which parallel loop makes two slices of one job part", "[MultiDiameter][Probe]")
+{
+    const DynamicPrintConfig config = reference_config({{"enable_support", "1"}, {"support_type", "tree(auto)"}});
+    for (int mask : {0, 1, 2, 4, 8, 16, 32, 31, 63}) {
+        Slic3r::BS::g_probe_serial_mask = mask;
+        std::fprintf(stderr, "PROBE mask=%d begin\n", mask);
+        std::set<std::string> gcodes;
+        for (int run = 0; run < 25; ++run) {
+            Print print;
+            Model model;
+            two_overhangs(print, model, config);
+            REQUIRE(print.validate().string.empty());
+            gcodes.insert(comparable_gcode(Test::gcode(print)));
+        }
+        std::fprintf(stderr, "PROBE mask=%d distinct_gcodes=%d\n", mask, int(gcodes.size()));
+    }
+    Slic3r::BS::g_probe_serial_mask = 0;
+    // Always fails, so that the test runner prints the fingerprints.
+    FAIL_CHECK("probe finished, see the PROBE lines");
 }
