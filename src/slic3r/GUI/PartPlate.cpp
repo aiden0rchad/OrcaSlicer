@@ -95,6 +95,7 @@
 #include "2DBed.hpp"
 #include "3DBed.hpp"
 #include "PartPlate.hpp"
+#include "FilamentMapPanel.hpp"
 #include "Camera.hpp"
 #include "GUI_Colors.hpp"
 #include "GUI_ObjectList.hpp"
@@ -2600,7 +2601,8 @@ void PartPlate::render_icons(bool bottom, bool only_name, int hover_id)
 
             PresetBundle* preset = wxGetApp().preset_bundle;
             bool dual_bbl = (preset->is_bbl_vendor() && preset->get_printer_extruder_count() == 2);
-            if (dual_bbl) {
+            // A hotend rack (P3C) shows the icon while it has something to group, as Bambu Studio does.
+            if (dual_bbl || rack_filament_grouping_shown()) {
                 if (hover_id == PLATE_FILAMENT_MAP_ID){
                     render_icon_texture(m_plate_filament_map_icon.model, m_partplate_list->m_plate_set_filament_map_hovered_texture);
                     set_hover_tooltip(_u8L("Filament grouping"));
@@ -2995,7 +2997,8 @@ void PartPlate::register_raycasters_for_picking(GLCanvas3D &canvas)
     // Only register filament map button for H2D (dual-extruder Bambu Lab) printers
     PresetBundle* preset = wxGetApp().preset_bundle;
     bool dual_bbl = (preset && preset->is_bbl_vendor() && preset->get_printer_extruder_count() == 2);
-    if (dual_bbl)
+    // A hotend rack keeps the button registered; it is drawn, and opens the dialog, only while grouping applies.
+    if (dual_bbl || edited_printer_is_rack())
         register_model_for_picking(canvas, m_plate_filament_map_icon, picking_id_component(PLATE_FILAMENT_MAP_ID));
 
     // Register IDEX/IQEX mode icon only when IDEX/IQEX is active and geometry is initialized.
@@ -3680,6 +3683,30 @@ bool PartPlate::check_filament_printable(const DynamicPrintConfig &config, wxStr
 {
     error_message.clear();
     FilamentMapMode mode = this->get_real_filament_map_mode(config);
+    const bool supports_tpu285 = get_extruder_supported_nozzle_volume_types(config, 0).count(nvtTPU285) > 0;
+    if (supports_tpu285) {
+        const auto configured = get_configured_nozzle_volume_types(config);
+        const auto assigned = get_real_filament_volume_maps(config);
+        const auto &bundle = *wxGetApp().preset_bundle;
+        for (int id : get_extruders(true)) {
+            if (id < 1 || size_t(id) > bundle.filament_presets.size()) continue;
+            const Preset *filament = bundle.filaments.find_preset(bundle.filament_presets[id - 1], false);
+            const auto *variants = filament ? filament->config.option<ConfigOptionStrings>("filament_extruder_variant") : nullptr;
+            if (!variants) continue;
+            auto candidates = configured;
+            if ((mode == fmmManual || mode == fmmNozzleManual) && size_t(id) <= assigned.size() && assigned[id - 1] != nvtHybrid) {
+                candidates.clear();
+                const auto type = static_cast<NozzleVolumeType>(assigned[id - 1]);
+                if (configured.count(type)) candidates.insert(type);
+            }
+            if (!configured.empty() && std::none_of(candidates.begin(), candidates.end(), [&](NozzleVolumeType type) {
+                    return is_nozzle_printable_for_filament(type, variants->values, bundle.filaments.is_bbl_brand_filament(*filament));
+                })) {
+                error_message = format_wxstr(_L("The selected nozzle cannot print %1%."), from_u8(filament->name));
+                return false;
+            }
+        }
+    }
     // only check printablity if we have explicit map result
     if (mode != fmmManual)
         return true;
@@ -4093,22 +4120,27 @@ arrangement::ArrangePolygon PartPlate::estimate_wipe_tower_polygon(const Dynamic
 	// on cramped plates). std::clamp is UB if lo > hi, so keep every hi >= lo.
 	const float margin = WIPE_TOWER_MARGIN + wp_brim_width;
 	BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format("arrange wipe_tower: wp_brim_width %1%") % wp_brim_width;
-	const float x_hi   = std::max(margin, (float) plate_width - w - margin);
-	const float y_hi   = std::max(margin, (float) plate_depth - depth - margin);
+	// The position is in the printer's frame, where a bed may start below 0 (centred origin).
+	const float bed_x  = float(m_bounding_box.min.x() - m_origin.x());
+	const float bed_y  = float(m_bounding_box.min.y() - m_origin.y());
+	const float x_lo   = bed_x + margin;
+	const float y_lo   = bed_y + margin;
+	const float x_hi   = std::max(x_lo, bed_x + plate_width - w - margin);
+	const float y_hi   = std::max(y_lo, bed_y + plate_depth - depth - margin);
 	const float margin_c = (float) WIPE_TOWER_AUTO_MARGIN + wp_brim_width;
-	float x_lo_c = margin_c, x_hi_c = (float) plate_width - w - margin_c;
-	if (x_lo_c > x_hi_c) { x_lo_c = margin; x_hi_c = x_hi; }
-	float y_lo_c = margin_c, y_hi_c = (float) plate_depth - depth - margin_c;
-	if (y_lo_c > y_hi_c) { y_lo_c = margin; y_hi_c = y_hi; }
+	float x_lo_c = bed_x + margin_c, x_hi_c = bed_x + plate_width - w - margin_c;
+	if (x_lo_c > x_hi_c) { x_lo_c = x_lo; x_hi_c = x_hi; }
+	float y_lo_c = bed_y + margin_c, y_hi_c = bed_y + plate_depth - depth - margin_c;
+	if (y_lo_c > y_hi_c) { y_lo_c = y_lo; y_hi_c = y_hi; }
 	// Drag clamps reach this limit through the volume's bounding box (post-slice: the real
 	// mesh, a couple of mm inside this reserved estimate), so a drop can land slightly out
 	// of bounds — snap it onto the bound; only far-out positions get the comfort re-place.
 	const float tol = 5.f;
 	const float saved_x = x, saved_y = y;
-	const bool  replace_x = x < margin - tol || x > x_hi + tol;
-	const bool  replace_y = y < margin - tol || y > y_hi + tol;
-	x = replace_x ? std::clamp(x, x_lo_c, x_hi_c) : std::clamp(x, margin, x_hi);
-	y = replace_y ? std::clamp(y, y_lo_c, y_hi_c) : std::clamp(y, margin, y_hi);
+	const bool  replace_x = x < x_lo - tol || x > x_hi + tol;
+	const bool  replace_y = y < y_lo - tol || y > y_hi + tol;
+	x = replace_x ? std::clamp(x, x_lo_c, x_hi_c) : std::clamp(x, x_lo, x_hi);
+	y = replace_y ? std::clamp(y, y_lo_c, y_hi_c) : std::clamp(y, y_lo, y_hi);
 	if (relocation != nullptr && (replace_x || replace_y)) {
 		relocation->moved = true;
 		// The footprint keeps clear of every object and its brim, and turns about its anchor
@@ -4128,7 +4160,7 @@ arrangement::ArrangePolygon PartPlate::estimate_wipe_tower_polygon(const Dynamic
 			std::optional<Point> clear = nearest_clear_wipe_tower_anchor(
 				BoundingBox(Point(scaled(x_lo_c), scaled(y_lo_c)), Point(scaled(x_hi_c), scaled(y_hi_c))), tower, objects, saved);
 			if (!clear)
-				clear = nearest_clear_wipe_tower_anchor(BoundingBox(Point(scaled(margin), scaled(margin)), Point(scaled(x_hi), scaled(y_hi))),
+				clear = nearest_clear_wipe_tower_anchor(BoundingBox(Point(scaled(x_lo), scaled(y_lo)), Point(scaled(x_hi), scaled(y_hi))),
 				                                        tower, objects, saved);
 			if (clear) {
 				x = static_cast<float>(unscaled(clear->x()));
@@ -5236,8 +5268,9 @@ bool PartPlate::set_shape(const Pointfs& shape, const Pointfs& exclude_areas, co
 			bool dual_bbl = false;
 			PresetBundle* preset = wxGetApp().preset_bundle;
 			dual_bbl = (preset->is_bbl_vendor() && preset->get_printer_extruder_count() == 2);
-			calc_vertex_for_icons(dual_bbl ? 5 : 6, m_plate_filament_map_icon);
-			calc_vertex_for_icons(dual_bbl ? 6 : 5, m_move_front_icon);
+			const bool map_icon = dual_bbl || edited_printer_is_rack();
+			calc_vertex_for_icons(map_icon ? 5 : 6, m_plate_filament_map_icon);
+			calc_vertex_for_icons(map_icon ? 6 : 5, m_move_front_icon);
 			{
 				auto* is_imex_opt = preset->printers.get_edited_preset().config.option<ConfigOptionBool>("is_imex");
 				if (is_imex_opt && is_imex_opt->value) {

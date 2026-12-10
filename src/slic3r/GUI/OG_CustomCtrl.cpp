@@ -6,6 +6,11 @@
 #include "GUI_App.hpp"
 #include "MsgDialog.hpp"
 
+#include <libslic3r/PrintConfig.hpp>
+#include <libslic3r/libslic3r.h>
+#include <libslic3r/Utils.hpp>
+#include <exception>
+#include <slic3r/GUI/CustomHitTargets.hpp>
 #include <wx/gdicmn.h>
 #include <wx/panel.h>
 #include <wx/stattext.h>
@@ -23,6 +28,9 @@
 #include <string>
 #include <wx/settings.h>
 #include "slic3r/GUI/Widgets/StateColor.hpp"
+#include "slic3r/GUI/Widgets/TextInput.hpp"
+#include "libslic3r/Flow.hpp"
+#include "libslic3r/PresetBundle.hpp"
 #include "slic3r/GUI/GUI.hpp"
 #include "libslic3r/Config.hpp"
 #include <algorithm>
@@ -80,12 +88,38 @@ OG_CustomCtrl::OG_CustomCtrl(   wxWindow*            parent,
     //m_bmp_mode_sz       = get_bitmap_size(create_scaled_bitmap("mode_simple", this, wxOSX ? 10 : 12));
     m_bmp_blinking_sz   = get_bitmap_size(create_scaled_bitmap("blank_16", this));
 
+    if (const PresetBundle *bundle = wxGetApp().preset_bundle)
+        m_multi_nozzle_mode_enabled = multi_nozzle_diameter_mode_enabled(bundle->project_config);
     init_ctrl_lines();// from og.lines()
+    refresh_nozzle_mirror_context();
 
     this->Bind(wxEVT_PAINT,     &OG_CustomCtrl::OnPaint, this);
     this->Bind(wxEVT_MOTION,    &OG_CustomCtrl::OnMotion, this);
     this->Bind(wxEVT_LEFT_DOWN, &OG_CustomCtrl::OnLeftDown, this);
     this->Bind(wxEVT_LEAVE_WINDOW, &OG_CustomCtrl::OnLeaveWin, this);
+}
+
+// Studio (refresh_nozzle_mirror_context): the lines flagged nozzle_diameter_mirror can list every supported nozzle
+// diameter in multi-diameter mode, whatever the nozzles installed or used.
+void OG_CustomCtrl::refresh_nozzle_mirror_context()
+{
+    const PresetBundle *bundle = wxGetApp().preset_bundle;
+    m_nozzle_mirror_enabled    = false;
+    m_primary_nozzle_diameter  = 0.0;
+    m_nozzle_diameters.clear();
+    const bool has_mirror_lines = std::any_of(ctrl_lines.begin(), ctrl_lines.end(),
+                                              [](const CtrlLine &line) { return line.og_line.nozzle_diameter_mirror; });
+    if (has_mirror_lines && bundle != nullptr && multi_nozzle_diameter_mode_enabled(bundle->project_config)) {
+        m_primary_nozzle_diameter = primary_nozzle_diameter(bundle->printers.get_edited_preset().config);
+        m_nozzle_mirror_enabled   = m_primary_nozzle_diameter > EPSILON;
+        if (m_nozzle_mirror_enabled)
+            m_nozzle_diameters = {0.2, 0.4, 0.6, 0.8};
+    }
+    if (!m_nozzle_mirror_enabled)
+        for (CtrlLine &line : ctrl_lines) {
+            line.nozzle_mirror_expanded = false;
+            line.rect_nozzle_mirror     = wxRect();
+        }
 }
 
 void OG_CustomCtrl::init_ctrl_lines()
@@ -198,6 +232,16 @@ wxPoint OG_CustomCtrl::get_pos(const Line& line, Field* field_in/* = nullptr*/)
         {
             // BBS: new layout
             // h_pos = m_bmp_mode_sz.GetWidth() + m_h_gap;
+            const int blinking_button_width = m_bmp_blinking_sz.GetWidth() + m_h_gap;
+            // A row toggle is drawn at the start of the row and keeps the act slot after the value:
+            // a publish row shows the Tab's revert-to-saved icon there as any other row does.
+            if (line.row_toggle)
+                h_pos += row_toggle_width() + m_h_gap + toggle_gap();
+            // A per-extruder icon on a row that also carries a toggle sits after the toggle, not
+            // in the left margin the sidebar uses.
+            if (line.row_toggle && line_has_multi_extruder_icon(line))
+                h_pos += multi_extruder_width() + m_h_gap;
+
             if (line.near_label_widget_win) {
                 wxSize near_label_widget_sz = line.near_label_widget_win->GetSize();
                 if (field_in)
@@ -207,11 +251,10 @@ wxPoint OG_CustomCtrl::get_pos(const Line& line, Field* field_in/* = nullptr*/)
                     break;
                 }
             }
+
             wxString label = line.label;
             if (opt_group->label_width != 0)
                 add_label_width(ctrl_line, label, opt_group->label_width * m_em_unit);
-
-            int blinking_button_width = m_bmp_blinking_sz.GetWidth() + m_h_gap;
 
             if (line.widget) {
 #ifndef DISABLE_BLINKING
@@ -289,7 +332,7 @@ wxPoint OG_CustomCtrl::get_pos(const Line& line, Field* field_in/* = nullptr*/)
             break;
         }
         if (ctrl_line.is_visible)
-            v_pos += ctrl_line.height;
+            v_pos += ctrl_line.total_height();
     }
 
     return wxPoint(h_pos, v_pos);
@@ -351,6 +394,37 @@ void OG_CustomCtrl::OnPaint(wxPaintEvent&)
     if(!this->opt_group->custom_ctrl)
         return;
 
+    // Studio: the lines of the options multi-diameter mode resolves per nozzle follow the mode of the project.
+    const PresetBundle *bundle = wxGetApp().preset_bundle;
+    const bool multi_nozzle_mode = bundle != nullptr && multi_nozzle_diameter_mode_enabled(bundle->project_config);
+    if (multi_nozzle_mode != m_multi_nozzle_mode_enabled) {
+        m_multi_nozzle_mode_enabled = multi_nozzle_mode;
+        if (!m_multi_nozzle_refresh_pending) {
+            m_multi_nozzle_refresh_pending = true;
+            CallAfter([this]() {
+                m_multi_nozzle_refresh_pending = false;
+                for (CtrlLine& line : ctrl_lines)
+                    line.update_field_visibility();
+                Refresh();
+            });
+        }
+    }
+    // Studio: the nozzle diameter rows follow the mode and the printer; a change re-lays the lines out.
+    const bool                had_mirror_enabled   = m_nozzle_mirror_enabled;
+    const double              old_primary_diameter = m_primary_nozzle_diameter;
+    const bool                had_expanded         = std::any_of(ctrl_lines.begin(), ctrl_lines.end(),
+                                                                 [](const CtrlLine &line) { return line.nozzle_mirror_expanded; });
+    refresh_nozzle_mirror_context();
+    if (!m_nozzle_mirror_refresh_pending &&
+        (had_mirror_enabled != m_nozzle_mirror_enabled || std::abs(old_primary_diameter - m_primary_nozzle_diameter) > EPSILON) &&
+        (had_expanded || m_nozzle_mirror_enabled != had_mirror_enabled)) {
+        m_nozzle_mirror_refresh_pending = true;
+        CallAfter([this]() {
+            m_nozzle_mirror_refresh_pending = false;
+            recalculate_and_refresh();
+        });
+    }
+
     wxPaintDC dc(this);
 
     wxCoord h_pos = get_title_width() * m_em_unit + 4; // ORCA Align label with group title. StaticLine.cpp uses 18px for icon 5px for spacing. Spacing doesnt scales on messureSize()
@@ -366,7 +440,7 @@ void OG_CustomCtrl::OnPaint(wxPaintEvent&)
         if (!line.is_visible)
             continue;
         line.render(dc, h_pos, v_pos);
-        v_pos += line.height;
+        v_pos += line.total_height();
     }
 }
 
@@ -384,8 +458,17 @@ void OG_CustomCtrl::OnMotion(wxMouseEvent& event)
     bool suppress_hyperlinks = false;
 
     for (CtrlLine& line : ctrl_lines) {
+        // A line that is not drawn or draws no toggle must drop its hover flag: its box is not
+        // repainted, so a stale one would keep the toggle looking hovered.
+        line.is_row_toggle_hover = line.is_visible && line.row_toggle() != nullptr &&
+                                   is_point_in_rect(pos, line.rect_row_toggle);
+
         if (!line.is_visible) continue;
         line.is_focused = is_point_in_rect(pos, line.rect_label);
+        // The first label or act-slot hit supplies the tooltip; keep walking only to settle every
+        // line's hover and focus state in this same pass.
+        if (focusedLine != nullptr || !tooltip.IsEmpty())
+            continue;
         if (line.is_focused) {
             if (!suppress_hyperlinks && !line.og_line.label_path.empty())
                 tooltip = OptionsGroup::get_url(line.og_line.label_path) + "\n\n";
@@ -409,7 +492,7 @@ void OG_CustomCtrl::OnMotion(wxMouseEvent& event)
                 ? line.og_line.get_options().front().opt_id : into_u8(line.og_line.label);
             markdowntip.erase(0, markdowntip.find_last_of('#') + 1);
             // BBS
-            break;
+            continue;
         }
 
         size_t undo_icons_cnt = line.rects_undo_icon.size();
@@ -437,8 +520,20 @@ void OG_CustomCtrl::OnMotion(wxMouseEvent& event)
                 break;
             }
         }
-        if (!tooltip.IsEmpty())
-            break;
+        // Studio: the mirrored per-nozzle value boxes are read-only and derived from the value of the line.
+        if (tooltip.IsEmpty() && line.og_line.nozzle_diameter_mirror && !option_set.empty()) {
+            for (const wxRect &rect : line.rects_nozzle_mirror_values)
+                if (is_point_in_rect(pos, rect)) {
+                    const std::string &mirror_key = option_set.front().opt.opt_key;
+                    if (mirror_key == "initial_layer_print_height")
+                        tooltip = _L("Read-only, automatically calculated from the base initial layer height");
+                    else if (mirror_key == "layer_height")
+                        tooltip = _L("Read-only, automatically calculated from the base layer height");
+                    else
+                        tooltip = _L("Read-only, automatically calculated from the base value");
+                    break;
+                }
+        }
     }
 
     // Set tooltips with information for each icon
@@ -471,10 +566,31 @@ void OG_CustomCtrl::OnLeftDown(wxMouseEvent& event)
 {
     const wxPoint pos = event.GetLogicalPosition(wxClientDC(this));
 
+    refresh_nozzle_mirror_context();
+    for (CtrlLine &line : ctrl_lines) {
+        if (line.is_visible && line.og_line.nozzle_diameter_mirror && m_nozzle_mirror_enabled &&
+            !line.rect_nozzle_mirror.IsEmpty() && is_point_in_rect(pos, line.rect_nozzle_mirror)) {
+            line.nozzle_mirror_expanded = !line.nozzle_mirror_expanded;
+            recalculate_and_refresh();
+            return;
+        }
+    }
+
     for (const CtrlLine& line : ctrl_lines) {
         if (!line.is_visible) continue;
         if (line.launch_browser())
             return;
+        if (RowToggle* toggle = line.row_toggle(); toggle != nullptr && is_point_in_rect(pos, line.rect_row_toggle)) {
+            if (toggle->enabled) {
+                toggle->checked = !toggle->checked;
+                if (toggle->on_change)
+                    toggle->on_change(toggle->checked);
+                Refresh();
+                Update();
+            }
+            event.Skip();
+            return;
+        }
         size_t undo_icons_cnt = line.rects_undo_icon.size();
         assert(line.rects_undo_icon.size() == line.rects_undo_to_sys_icon.size());
 
@@ -516,8 +632,10 @@ void OG_CustomCtrl::OnLeftDown(wxMouseEvent& event)
 
 void OG_CustomCtrl::OnLeaveWin(wxMouseEvent& event)
 {
-    for (CtrlLine& line : ctrl_lines)
+    for (CtrlLine& line : ctrl_lines) {
         line.is_focused = false;
+        line.is_row_toggle_hover = false;
+    }
 
     // BBS: markdown tip
     MarkdownTip::ShowTip("", "", {});
@@ -538,7 +656,7 @@ bool OG_CustomCtrl::update_visibility(ConfigOptionMode mode)
     for (CtrlLine& line : ctrl_lines) {
         line.update_visibility(mode);
         if (line.is_visible) {
-            v_pos += (wxCoord)line.height;
+            v_pos += (wxCoord)line.total_height();
 
             if (!line.is_separator()) { // Ignore separators
                 has_visible_lines = true;
@@ -646,6 +764,10 @@ void OG_CustomCtrl::msw_rescale()
     m_bmp_blinking_sz = create_scaled_bitmap("blank_16", this).GetSize();
     if (m_bmp_multi_extruder.bmp().IsOk())
         m_bmp_multi_extruder.msw_rescale();
+    for (ScalableBitmap* bmp : { &m_bmp_check_on, &m_bmp_check_off, &m_bmp_check_on_focused, &m_bmp_check_off_focused,
+                                 &m_bmp_check_on_disabled, &m_bmp_check_off_disabled })
+        if (bmp->bmp().IsOk())
+            bmp->msw_rescale();
 
     m_max_win_width = 0;
 
@@ -655,7 +777,7 @@ void OG_CustomCtrl::msw_rescale()
     for (CtrlLine& line : ctrl_lines) {
         line.msw_rescale();
         if (line.is_visible)
-            v_pos += (wxCoord)line.height;
+            v_pos += (wxCoord)line.total_height();
     }
     // BBS: multi-line title
     SetFont(Label::Head_16);
@@ -671,6 +793,63 @@ void OG_CustomCtrl::msw_rescale()
     this->SetMinSize(wxSize(h_pos, v_pos));
 
     GetParent()->Layout();
+}
+
+void OG_CustomCtrl::recalculate_and_refresh()
+{
+    refresh_nozzle_mirror_context();
+    wxCoord h_pos  = (ctrlWidth + get_title_width() - titleWidth) * m_em_unit;
+    wxCoord h_pos2 = get_title_width() * m_em_unit;
+    wxCoord v_pos  = 0;
+    for (CtrlLine &line : ctrl_lines) {
+        if (!line.is_visible)
+            continue;
+        line.correct_items_positions();
+        v_pos += line.total_height();
+    }
+    SetFont(Label::Head_16);
+    wxSize label_sz = GetTextExtent(GetLabel());
+    SetFont(m_font);
+    auto lineHeight = label_sz.y;
+    while (label_sz.x > h_pos2) {
+        label_sz.x -= h_pos2;
+        label_sz.y += lineHeight;
+    }
+    if (v_pos < label_sz.y) v_pos = label_sz.y;
+    this->SetMinSize(wxSize(h_pos, v_pos));
+    Refresh();
+    // The page scrolls: lay it out up to the scrolled window, whose virtual size follows the new height.
+    for (wxWindow *parent = GetParent(); parent != nullptr; parent = parent->GetParent()) {
+        parent->Layout();
+        if (auto *scrolled = dynamic_cast<wxScrolledWindow *>(parent)) {
+            scrolled->FitInside();
+            break;
+        }
+    }
+}
+
+void OG_CustomCtrl::refresh_nozzle_mirror_values(const t_config_option_key &opt_id)
+{
+    const bool has_mirror_lines = std::any_of(ctrl_lines.begin(), ctrl_lines.end(),
+                                              [](const CtrlLine &line) { return line.og_line.nozzle_diameter_mirror; });
+    if (!has_mirror_lines)
+        return;
+    if (!opt_id.empty() && std::none_of(ctrl_lines.begin(), ctrl_lines.end(), [&opt_id](const CtrlLine &line) {
+            const auto &options = line.og_line.get_options();
+            return line.og_line.nozzle_diameter_mirror && !options.empty() && options.front().opt_id == opt_id;
+        }))
+        return;
+    wxCoord old_height = 0;
+    for (const CtrlLine &line : ctrl_lines)
+        old_height += line.total_height();
+    refresh_nozzle_mirror_context();
+    wxCoord new_height = 0;
+    for (const CtrlLine &line : ctrl_lines)
+        new_height += line.total_height();
+    if (old_height != new_height)
+        recalculate_and_refresh();
+    else
+        Refresh();
 }
 
 void OG_CustomCtrl::sys_color_changed()
@@ -790,7 +969,139 @@ void OG_CustomCtrl::CtrlLine::update_visibility(ConfigOptionMode mode)
     if (og_line.extra_widget_sizer)
         og_line.extra_widget_sizer->ShowItems(is_visible);
 
-    for (auto opt : option_set) {
+    update_field_visibility();
+    correct_items_positions();
+}
+
+wxCoord OG_CustomCtrl::CtrlLine::total_height() const
+{
+    if (og_line.nozzle_diameter_mirror && nozzle_mirror_expanded && ctrl->m_nozzle_mirror_enabled)
+        return height * wxCoord(1 + ctrl->m_nozzle_diameters.size());
+    return height;
+}
+
+// Studio (render_nozzle_mirrors): a triangle left of the label expands one read-only row per supported nozzle
+// diameter, with the value that nozzle prints with: a line width as the engine resolves it for that nozzle, a layer
+// height scaled from the primary nozzle.
+void OG_CustomCtrl::CtrlLine::render_nozzle_mirrors(wxDC& dc, wxCoord h_pos, wxCoord v_pos, Field* field)
+{
+    rects_nozzle_mirror_values.clear();
+    if (!og_line.nozzle_diameter_mirror || !ctrl->m_nozzle_mirror_enabled) {
+        rect_nozzle_mirror = wxRect();
+        return;
+    }
+
+    const int arrow_size = std::max(4, ctrl->m_em_unit / 3);
+    const int arrow_x    = h_pos - lround(1.2 * ctrl->m_em_unit);
+    const int arrow_y    = v_pos + (height - arrow_size) / 2;
+    rect_nozzle_mirror   = wxRect(arrow_x - 4, arrow_y - 4, arrow_size + 8, arrow_size + 8);
+
+    wxPoint arrow[3];
+    if (nozzle_mirror_expanded) {
+        arrow[0] = wxPoint(arrow_x, arrow_y);
+        arrow[1] = wxPoint(arrow_x + arrow_size, arrow_y);
+        arrow[2] = wxPoint(arrow_x + arrow_size / 2, arrow_y + arrow_size);
+    } else {
+        arrow[0] = wxPoint(arrow_x, arrow_y);
+        arrow[1] = wxPoint(arrow_x, arrow_y + arrow_size);
+        arrow[2] = wxPoint(arrow_x + arrow_size, arrow_y + arrow_size / 2);
+    }
+    const wxBrush  old_brush      = dc.GetBrush();
+    const wxPen    old_pen        = dc.GetPen();
+    const wxColour old_text_color = dc.GetTextForeground();
+    const wxFont   old_font       = dc.GetFont();
+    auto restore = [&]() {
+        dc.SetBrush(old_brush);
+        dc.SetPen(old_pen);
+        dc.SetFont(old_font);
+        dc.SetTextForeground(old_text_color);
+    };
+    const wxColour muted = StateColor::darkModeColorFor(wxColour("#909090"));
+    dc.SetBrush(wxBrush(muted));
+    dc.SetPen(wxPen(muted));
+    dc.DrawPolygon(3, arrow);
+
+    auto *config_group = dynamic_cast<ConfigOptionsGroup *>(ctrl->opt_group);
+    const DynamicPrintConfig *config = config_group != nullptr ? config_group->get_config() : nullptr;
+    if (!nozzle_mirror_expanded || field == nullptr || field->getWindow() == nullptr || config == nullptr) {
+        restore();
+        return;
+    }
+
+    const std::string &opt_key       = og_line.get_options().front().opt.opt_key;
+    const bool         is_line_width = opt_key == "line_width" ||
+                                       (opt_key.size() > 11 && opt_key.compare(opt_key.size() - 11, 11, "_line_width") == 0);
+    const double       authored      = is_line_width || config->option(opt_key) == nullptr ? 0. : config->option(opt_key)->getFloat();
+
+    const wxWindow *parent_window = field->getWindow();
+    const wxSize    box_size      = parent_window->GetSize();
+    const int       box_x         = parent_window->GetPosition().x;
+    const wxColour  box_color     = StateColor::darkModeColorFor(wxColour("#F7F7F7"));
+    const wxColour  border_color  = StateColor::darkModeColorFor(wxColour("#DBDBDB"));
+
+    // Reuse the geometry of the field's TextInput so the value and unit columns line up with it.
+    const ::TextInput *text_input = dynamic_cast<const ::TextInput *>(parent_window);
+    const wxTextCtrl  *text_ctrl  = text_input ? text_input->GetTextCtrl() : nullptr;
+    const wxPoint      text_pos   = text_ctrl ? text_ctrl->GetPosition() : wxPoint(ctrl->m_em_unit / 2, 0);
+    const wxSize       text_size  = text_ctrl ? text_ctrl->GetSize() : box_size;
+    int text_margin_x = 0;
+    if (text_ctrl) {
+        const wxPoint margins = text_ctrl->GetMargins();
+        if (margins.x > 0)
+            text_margin_x = margins.x;
+    }
+    const wxFont   unit_font = parent_window->GetFont();
+    const wxString unit_text = _(og_line.get_options().front().opt.sidetext);
+    for (size_t i = 0; i < ctrl->m_nozzle_diameters.size(); ++i) {
+        dc.SetFont(ctrl->m_font);
+        const double   diameter       = ctrl->m_nozzle_diameters[i];
+        const int      row_y          = v_pos + height * wxCoord(i + 1);
+        const wxString diameter_label = from_u8(format_diameter_to_str(diameter)) + "mm " + _L("nozzle");
+        const wxSize   label_size     = dc.GetTextExtent(diameter_label);
+        dc.SetTextForeground(muted);
+        dc.DrawText(diameter_label, h_pos + lround(1.5 * ctrl->m_em_unit), row_y + (height - label_size.y) / 2);
+
+        const int box_y = row_y + (height - box_size.y) / 2;
+        dc.SetBrush(wxBrush(box_color));
+        dc.SetPen(wxPen(border_color));
+        dc.DrawRoundedRectangle(box_x, box_y, box_size.x, box_size.y, 3);
+        rects_nozzle_mirror_values.emplace_back(box_x, box_y, box_size.x, box_size.y);
+
+        double value = 0.;
+        try {
+            value = is_line_width ? Flow::resolve_extrusion_width_for_nozzle(opt_key, *config, float(ctrl->m_primary_nozzle_diameter),
+                                                                             float(diameter), true) :
+                                    authored * diameter / ctrl->m_primary_nozzle_diameter;
+        } catch (const std::exception &) {
+            continue;
+        }
+        const wxString value_text = double_to_string(value);
+        const wxSize   value_size = dc.GetTextExtent(value_text);
+        dc.DrawText(value_text, box_x + text_pos.x + text_margin_x, box_y + text_pos.y + (text_size.y - value_size.y) / 2);
+
+        dc.SetFont(unit_font);
+        const wxSize unit_size = dc.GetTextExtent(unit_text);
+        const int unit_x = text_ctrl ? box_x + text_pos.x + text_size.x : box_x + box_size.x - unit_size.x - ctrl->m_em_unit / 2;
+        const int unit_y = text_ctrl ? box_y + (box_size.y + text_size.y) / 2 - unit_size.y : box_y + (box_size.y - unit_size.y) / 2;
+        dc.DrawText(unit_text, unit_x, unit_y);
+    }
+    restore();
+}
+
+bool OG_CustomCtrl::CtrlLine::multi_nozzle_auto_active() const
+{
+    if (!ctrl->m_multi_nozzle_mode_enabled || og_line.is_separator())
+        return false;
+    const std::vector<Option>& option_set = og_line.get_options();
+    return option_set.size() == 1 && is_multi_nozzle_auto_option(option_set.front().opt_id);
+}
+
+void OG_CustomCtrl::CtrlLine::update_field_visibility()
+{
+    if (og_line.is_separator() || draw_just_act_buttons)
+        return;
+    const bool show_field = is_visible && !multi_nozzle_auto_active();
+    for (auto opt : og_line.get_options()) {
         Field* field = ctrl->opt_group->get_field(opt.opt_id);
         if (!field)
             continue;
@@ -799,13 +1110,48 @@ void OG_CustomCtrl::CtrlLine::update_visibility(ConfigOptionMode mode)
             auto children = field->getSizer()->GetChildren();
             for (auto child : children)
                 if (child->IsWindow())
-                    child->GetWindow()->Show(is_visible);
+                    child->GetWindow()->Show(show_field);
         }
         else if (field->getWindow())
-            field->getWindow()->Show(is_visible);
+            field->getWindow()->Show(show_field);
     }
+}
 
-    correct_items_positions();
+// Studio (render_multi_nozzle_auto): a muted "Auto" box drawn where the field sits, without undo icons.
+void OG_CustomCtrl::CtrlLine::render_multi_nozzle_auto(wxDC& dc, Field* field)
+{
+    if (!multi_nozzle_auto_active() || field == nullptr)
+        return;
+
+    std::fill(rects_undo_icon.begin(), rects_undo_icon.end(), wxRect());
+    std::fill(rects_undo_to_sys_icon.begin(), rects_undo_to_sys_icon.end(), wxRect());
+    std::fill(rects_edit_icon.begin(), rects_edit_icon.end(), wxRect());
+
+    wxPoint box_pos;
+    wxSize  box_size;
+    if (field->getWindow() != nullptr) {
+        box_pos  = field->getWindow()->GetPosition();
+        box_size = field->getWindow()->GetSize();
+    } else if (field->getSizer() != nullptr) {
+        box_pos  = field->getSizer()->GetPosition();
+        box_size = field->getSizer()->GetSize();
+    } else
+        return;
+
+    const wxBrush  old_brush      = dc.GetBrush();
+    const wxPen    old_pen        = dc.GetPen();
+    const wxColour old_text_color = dc.GetTextForeground();
+    const wxString text           = _L("Auto");
+    dc.SetFont(ctrl->m_font);
+    const wxSize text_size = dc.GetTextExtent(text);
+    dc.SetBrush(wxBrush(StateColor::darkModeColorFor(wxColour("#F7F7F7"))));
+    dc.SetPen(wxPen(StateColor::darkModeColorFor(wxColour("#DBDBDB"))));
+    dc.DrawRoundedRectangle(box_pos.x, box_pos.y, box_size.x, box_size.y, 3);
+    dc.SetTextForeground(StateColor::darkModeColorFor(wxColour("#909090")));
+    dc.DrawText(text, box_pos.x + ctrl->m_em_unit / 2, box_pos.y + (box_size.y - text_size.y) / 2);
+    dc.SetBrush(old_brush);
+    dc.SetPen(old_pen);
+    dc.SetTextForeground(old_text_color);
 }
 
 void OG_CustomCtrl::CtrlLine::render_separator(wxDC& dc, wxCoord v_pos)
@@ -826,14 +1172,22 @@ void OG_CustomCtrl::CtrlLine::render(wxDC& dc, wxCoord h_pos, wxCoord v_pos)
         render_separator(dc, v_pos);
         return;
     }
+    // Rewrite the act-slot rectangles every paint: a row that stops drawing its marker must not
+    // keep the previous paint's hit area, or an empty slot would still answer clicks and tooltips.
+    std::fill(rects_undo_icon.begin(), rects_undo_icon.end(), wxRect());
+    std::fill(rects_undo_to_sys_icon.begin(), rects_undo_to_sys_icon.end(), wxRect());
 
     Field* field = og_line.get_options().empty() ? nullptr :
                    ctrl->opt_group->get_field(og_line.get_options().front().opt_id);
 
     bool suppress_hyperlinks = false;
     if (draw_just_act_buttons) {
+        // A full-width row (a G-code block) has no label column, so its toggle opens the row and
+        // the editor keeps its own band below.
+        if (og_line.row_toggle)
+            draw_row_toggle(dc, wxPoint(h_pos, v_pos));
         //BBS: GUI refactor
-        if (field && field->undo_bitmap()) {
+        else if (field && field->undo_bitmap()) {
             // if (field)
             //  BBS: new layout
             const wxPoint pos = draw_act_bmps(dc, wxPoint(h_pos, v_pos), field->undo_to_sys_bitmap()->bmp(),
@@ -845,19 +1199,33 @@ void OG_CustomCtrl::CtrlLine::render(wxDC& dc, wxCoord h_pos, wxCoord v_pos)
     }
 
     const std::vector<Option>& option_set = og_line.get_options();
+    render_nozzle_mirrors(dc, h_pos, v_pos, field);
 
-    // ORCA draw multi_extruder icon to spacing before field lines so labels keep aligned
-    bool is_multi_extruder = false;
-    if (ctrl->opt_group->draw_multi_extruder)
-        for (const Option& opt : option_set)
-            is_multi_extruder |= opt.opt_id.find_last_of('#') != std::string::npos;
+    // ORCA draw multi_extruder icon to spacing before field lines so labels keep aligned. The Tab
+    // marks the rows by a '#' in the option id; a caller that keys every row by a column sets
+    // Line::multi_extruder instead.
+    const bool is_multi_extruder = ctrl->line_has_multi_extruder_icon(og_line);
+
+    // A row toggle opens the row: [checkbox] label ... value, in every section.
+    const wxCoord row_start = h_pos;
+    if (og_line.row_toggle)
+        h_pos = draw_row_toggle(dc, wxPoint(h_pos, v_pos)).x;
+
+    // The per-extruder icon keeps the sidebar's position: in the row's left margin, left of the
+    // label, so the label column does not shift. A row with a publish checkbox draws it after the
+    // checkbox instead, and the label moves right past it.
     if (is_multi_extruder) {
-        if (!ctrl->m_bmp_multi_extruder.bmp().IsOk())
-            ctrl->m_bmp_multi_extruder = ScalableBitmap(ctrl, "multi_extruder");
+        ctrl->init_multi_extruder_bitmap();
         const wxBitmap& bmp    = ctrl->m_bmp_multi_extruder.bmp();
         const wxSize    bmp_sz = get_bitmap_size(bmp); // Logical size. GetWidth() returns physical pixels on macOS retina which pushes icon outside of control
-        const wxCoord   icon_x = std::max(0, h_pos - bmp_sz.GetWidth() - ctrl->m_h_gap);
         const wxCoord   icon_y = v_pos + lround((height - bmp_sz.GetHeight()) / 2);
+        wxCoord         icon_x;
+        if (og_line.row_toggle) {
+            icon_x = h_pos;
+            h_pos += bmp_sz.GetWidth() + ctrl->m_h_gap;
+        } else {
+            icon_x = std::max(0, row_start - bmp_sz.GetWidth() - ctrl->m_h_gap);
+        }
         dc.DrawBitmap(bmp, icon_x, icon_y, true);
     }
 
@@ -907,7 +1275,22 @@ void OG_CustomCtrl::CtrlLine::render(wxDC& dc, wxCoord h_pos, wxCoord v_pos)
         }
     };
 
+    render_multi_nozzle_auto(dc, field);
     auto draw_buttons = [&h_pos, &dc, &v_pos, this](Field* field, size_t bmp_rect_id = 0) {
+        // A publish row draws its revert icon only while its row is checked, enabled and its value
+        // differs from the saved preset: an unchecked or disabled row's value is not editable, so
+        // reverting it would change only the private preset while the real one keeps the edit. The
+        // slot keeps its width and gets no hit rectangle, so values and units stay in their column
+        // and the empty space is inert.
+        if (og_line.row_toggle && field != nullptr &&
+            (!og_line.row_toggle->enabled || !og_line.row_toggle->checked || !field->m_is_modified_value)) {
+            if (field->undo_bitmap() != nullptr)
+                h_pos += get_bitmap_size(field->undo_bitmap()->bmp()).GetWidth() + ctrl->m_h_gap;
+            return;
+        }
+        // Studio: an "Auto" line has no undo icons.
+        if (multi_nozzle_auto_active())
+            return;
         if (field && field->undo_to_sys_bitmap()) {
             h_pos = draw_act_bmps(dc, wxPoint(h_pos, v_pos), field->undo_to_sys_bitmap()->bmp(), field->undo_bitmap()->bmp(), field->blink(), bmp_rect_id).x;
         }
@@ -1087,6 +1470,123 @@ wxPoint OG_CustomCtrl::CtrlLine::draw_act_bmps(wxDC& dc, wxPoint pos, const wxBi
     h_pos += bmp_dim2 + ctrl->m_h_gap;
 
     return wxPoint(h_pos, v_pos);
+}
+
+// Paints the opt-in row toggle, using the same bitmaps ::CheckBox uses. Returns the x the
+// following columns continue from.
+wxPoint OG_CustomCtrl::CtrlLine::draw_row_toggle(wxDC& dc, wxPoint pos)
+{
+    const RowToggle* toggle = row_toggle();
+    if (toggle == nullptr)
+        return pos;
+
+    ctrl->init_row_toggle_bitmaps();
+    const ScalableBitmap* bmp = nullptr;
+    if (!toggle->enabled)
+        bmp = toggle->checked ? &ctrl->m_bmp_check_on_disabled : &ctrl->m_bmp_check_off_disabled;
+    else if (is_row_toggle_hover)
+        bmp = toggle->checked ? &ctrl->m_bmp_check_on_focused : &ctrl->m_bmp_check_off_focused;
+    else
+        bmp = toggle->checked ? &ctrl->m_bmp_check_on : &ctrl->m_bmp_check_off;
+
+    // Same vertical centring draw_act_bmps uses for the undo icon. The toggle's own gap sits
+    // between the box and whatever it shares the row with.
+    const int     gap    = ctrl->toggle_gap();
+    const wxSize  bmp_sz = get_bitmap_size(bmp->bmp());
+    const wxCoord v_pos  = pos.y + lround((height - bmp_sz.GetHeight()) / 2);
+    rect_row_toggle      = wxRect(pos.x, v_pos, bmp_sz.GetWidth(), bmp_sz.GetHeight());
+
+    dc.DrawBitmap(bmp->bmp(), pos.x, v_pos);
+
+    // Keep the following columns where get_pos() reserves them: the drawn box's width, then the
+    // control's gap and the toggle's gap.
+    return wxPoint(pos.x + bmp_sz.GetWidth() + ctrl->m_h_gap + gap, pos.y);
+}
+
+void OG_CustomCtrl::init_row_toggle_bitmaps()
+{
+    if (m_row_toggle_bitmaps_ready)
+        return;
+    m_bmp_check_on           = ScalableBitmap(this, "check_on", 18);
+    m_bmp_check_off          = ScalableBitmap(this, "check_off", 18);
+    m_bmp_check_on_focused   = ScalableBitmap(this, "check_on_focused", 18);
+    m_bmp_check_off_focused  = ScalableBitmap(this, "check_off_focused", 18);
+    m_bmp_check_on_disabled  = ScalableBitmap(this, "check_on_disabled", 18);
+    m_bmp_check_off_disabled = ScalableBitmap(this, "check_off_disabled", 18);
+    m_row_toggle_bitmaps_ready = true;
+}
+
+wxCoord OG_CustomCtrl::row_toggle_width()
+{
+    init_row_toggle_bitmaps();
+    return get_bitmap_size(m_bmp_check_on.bmp()).GetWidth();
+}
+
+// The key a line's toggle is named by: its first option's id, or its English label for a line that
+// holds no option.
+static std::string row_toggle_name(const Line &line)
+{
+    return line.get_options().empty() ? into_u8(line.label_en) : line.get_options().front().opt_id;
+}
+
+std::vector<CustomHitTargets::Target> OG_CustomCtrl::hit_targets() const
+{
+    std::vector<Target> out;
+    for (const CtrlLine &line : ctrl_lines) {
+        // A row the tab's rule hides is not shown, so a tool cannot reach what it cannot see.
+        const RowToggle *toggle = line.is_visible ? line.row_toggle() : nullptr;
+        if (toggle == nullptr || line.rect_row_toggle.IsEmpty())
+            continue;
+        out.push_back(Target{row_toggle_name(line.og_line), line.og_line.label, line.rect_row_toggle, toggle->checked,
+                             toggle->enabled});
+    }
+    return out;
+}
+
+bool OG_CustomCtrl::set_hit_target(const std::string &name, bool checked)
+{
+    for (CtrlLine &line : ctrl_lines) {
+        if (!line.is_visible)
+            continue;
+        RowToggle *toggle = line.row_toggle();
+        if (toggle == nullptr || !toggle->enabled || row_toggle_name(line.og_line) != name)
+            continue;
+        // The same path a click takes, so the row's own handler and the page's rules run.
+        if (toggle->checked != checked) {
+            toggle->checked = checked;
+            if (toggle->on_change)
+                toggle->on_change(checked);
+            Refresh();
+            Update();
+        }
+        return true;
+    }
+    return false;
+}
+
+void OG_CustomCtrl::init_multi_extruder_bitmap()
+{
+    if (!m_bmp_multi_extruder.bmp().IsOk())
+        m_bmp_multi_extruder = ScalableBitmap(this, "multi_extruder");
+}
+
+bool OG_CustomCtrl::line_has_multi_extruder_icon(const Line& line) const
+{
+    // The Tab marks a per-extruder row by a '#' in the option id; a caller that keys every row by a
+    // column sets Line::multi_extruder instead.
+    if (line.multi_extruder)
+        return true;
+    if (!opt_group->draw_multi_extruder)
+        return false;
+    return std::any_of(line.get_options().begin(), line.get_options().end(), [](const Option& opt) {
+        return opt.opt_id.find_last_of('#') != std::string::npos;
+    });
+}
+
+wxCoord OG_CustomCtrl::multi_extruder_width()
+{
+    init_multi_extruder_bitmap();
+    return get_bitmap_size(m_bmp_multi_extruder.bmp()).GetWidth();
 }
 
 wxCoord OG_CustomCtrl::CtrlLine::draw_edit_bmp(wxDC &dc, wxPoint pos, const wxBitmap& bmp_edit)

@@ -17,6 +17,7 @@
 #include "libslic3r/Zipper.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Semver.hpp"
+#include "libslic3r/Slicing.hpp"
 #include "libslic3r/Preset.hpp"
 #include "libslic3r/MultiNozzleUtils.hpp"
 #include "libslic3r/ProjectTask.hpp"
@@ -1159,7 +1160,7 @@ SCENARIO("a project saved under the pre-rename recipe name still loads", "[3mf][
 
 // .3mf multi-nozzle round-trip.
 // Locks the load/save handling for the H2C multi-nozzle plate metadata:
-//   * filament_volume_maps  -> plate config "filament_volume_map" (with the >1 -> 0 clamp)
+//   * filament_volume_maps  -> plate config "filament_volume_map" (TPU285 preserved, legacy clamp otherwise)
 //   * nozzle_volume_type    -> PlateData::nozzle_volume_types (previously write-only)
 // and pins the deliberately-lossy keys (enable_filament_dynamic_map) so a future change has to
 // consciously unpin them. Uses a store_bbs_3mf -> load_bbs_3mf cycle (no external fixture needed).
@@ -1175,11 +1176,11 @@ SCENARIO("H2C multi-nozzle .3mf round-trip", "[3mf][MultiNozzle]") {
         ScopedTemporaryDir backup_dir("orca_mn");
         model.set_backup_path(backup_dir.string());
 
-        // Global (printer) config: give nozzle_volume_type a non-default value so the slice_info
-        // read-back is a meaningful assertion (High Flow == 1).
+        // Global (printer) config: cover both the legacy type and TPU285's serialized value 4.
+        const auto volume_type = GENERATE(nvtHighFlow, nvtTPU285);
         DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
         config.set_key_value("nozzle_volume_type",
-                             new ConfigOptionEnumsGeneric({ (int) NozzleVolumeType::nvtHighFlow }));
+                             new ConfigOptionEnumsGeneric({ (int) volume_type }));
 
         PlateData* plate = new PlateData();
         plate->plate_index      = 0;
@@ -1187,9 +1188,8 @@ SCENARIO("H2C multi-nozzle .3mf round-trip", "[3mf][MultiNozzle]") {
         plate->filament_maps    = { 1, 2, 1 }; // slice_info uses this; keep it == model_settings' value
         plate->config.set_key_value("filament_map_mode", new ConfigOptionEnum<FilamentMapMode>(fmmManual));
         plate->config.set_key_value("filament_map", new ConfigOptionInts({ 1, 2, 1 }));
-        // Deliberately include out-of-range volume-type ids (2 == Hybrid, 3 == TPU High Flow):
-        // the loader must clamp them back to Standard (0).
-        plate->config.set_key_value("filament_volume_map", new ConfigOptionInts({ 0, 2, 1, 3 }));
+        // Retain the existing Hybrid/TPU High Flow import clamp, but preserve TPU285.
+        plate->config.set_key_value("filament_volume_map", new ConfigOptionInts({ 0, 2, 1, 3, 4 }));
         // Known-lossy: a true value must NOT survive the round-trip (slice_info hardcodes false,
         // model_settings never writes it).
         plate->config.set_key_value("enable_filament_dynamic_map", new ConfigOptionBool(true));
@@ -1228,13 +1228,13 @@ SCENARIO("H2C multi-nozzle .3mf round-trip", "[3mf][MultiNozzle]") {
                 REQUIRE(fmap != nullptr);
                 REQUIRE(fmap->values == std::vector<int>({ 1, 2, 1 }));
 
-                // filament_volume_map (model_settings) with the >1 -> 0 clamp
+                // filament_volume_map retains TPU285 while keeping the legacy clamp.
                 auto* fvmap = rt->config.option<ConfigOptionInts>("filament_volume_map");
                 REQUIRE(fvmap != nullptr);
-                REQUIRE(fvmap->values == std::vector<int>({ 0, 0, 1, 0 }));
+                REQUIRE(fvmap->values == std::vector<int>({ 0, 0, 1, 0, 4 }));
 
                 // nozzle_volume_type read-back into PlateData::nozzle_volume_types
-                REQUIRE(rt->nozzle_volume_types == "1");
+                REQUIRE(rt->nozzle_volume_types == std::to_string(int(volume_type)));
 
                 // enable_filament_dynamic_map pinned lossy: model_settings never serializes it and
                 // slice_info hardcodes false, so the `true` we set is dropped. Pinned here
@@ -2995,4 +2995,64 @@ TEST_CASE("A text part's arc radius that is not a number is dropped on load", "[
     const ModelVolume &loaded = *restored.objects.front()->volumes.front();
     REQUIRE(loaded.text_configuration.has_value());
     CHECK_FALSE(loaded.text_configuration->style.prop.arc_radius.has_value());
+}
+
+TEST_CASE("Spiral height bands and their flow settings survive an Orca 3MF round trip", "[3mf][SpiralVase]")
+{
+    ScopedSlic3rTemporaryDir temporary_dir("orca_range_spiral");
+    Model model;
+    model.set_backup_path((temporary_dir.path() / "source_backup").string());
+    ModelObject *object = model.add_object();
+    object->add_volume(make_cube(20., 20., 20.));
+    object->add_instance();
+    DynamicPrintConfig source;
+    source.set_key_value("filament_settings_id", new ConfigOptionStrings{"PLA"});
+    DynamicPrintConfig band;
+    band.set_deserialize_strict({
+        { "range_spiral_mode", true }, { "range_spiral_mode_smooth", true },
+        { "range_spiral_max_xy_smoothing", "75%" },
+        { "range_spiral_starting_flow_ratio", 0.25 },
+        { "range_spiral_finishing_flow_ratio", 0.6 },
+        { "wall_loops", 1 }, { "sparse_infill_density", 0 },
+    });
+    for (const t_layer_height_range &range : {t_layer_height_range{5., 10.}, t_layer_height_range{12., 17.}}) {
+        ModelConfig config;
+        config.assign_config(band);
+        object->layer_config_ranges.emplace(range, config);
+    }
+    const std::string path = (temporary_dir.path() / "range_spiral.3mf").string();
+    StoreParams params;
+    params.path = path;
+    params.model = &model;
+    params.config = &source;
+    params.strategy = SaveStrategy::Zip64 | SaveStrategy::Silence;
+    REQUIRE(store_bbs_3mf(params));
+
+    Model reloaded_model;
+    DynamicPrintConfig reloaded_config;
+    ConfigSubstitutionContext substitutions{ForwardCompatibilitySubstitutionRule::Disable};
+    PlateDataPtrs plates;
+    std::vector<Preset *> presets;
+    bool bbl = false, orca = false;
+    Semver version;
+    const bool loaded = load_bbs_3mf(path.c_str(), &reloaded_config, &substitutions, &reloaded_model,
+        &plates, &presets, &bbl, &orca, &version, nullptr, LoadStrategy::LoadModel | LoadStrategy::LoadConfig);
+    release_PlateData_list(plates);
+    for (Preset *preset : presets)
+        delete preset;
+    REQUIRE(loaded);
+    REQUIRE(reloaded_model.objects.size() == 1);
+    const auto &ranges = reloaded_model.objects.front()->layer_config_ranges;
+    REQUIRE(ranges.size() == 2);
+    for (const auto &[range, config] : ranges) {
+        REQUIRE(object->layer_config_ranges.count(range) == 1);
+        CHECK(config.get().opt_bool("range_spiral_mode"));
+        CHECK(config.get().opt_bool("range_spiral_mode_smooth"));
+        const auto *smoothing = config.get().option<ConfigOptionFloatOrPercent>("range_spiral_max_xy_smoothing");
+        REQUIRE(smoothing != nullptr);
+        CHECK(smoothing->percent);
+        CHECK_THAT(smoothing->value, Catch::Matchers::WithinAbs(75., 1e-6));
+        CHECK_THAT(config.opt_float("range_spiral_starting_flow_ratio"), Catch::Matchers::WithinAbs(0.25, 1e-6));
+        CHECK_THAT(config.opt_float("range_spiral_finishing_flow_ratio"), Catch::Matchers::WithinAbs(0.6, 1e-6));
+    }
 }

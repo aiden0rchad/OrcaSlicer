@@ -86,7 +86,7 @@ const int LEFT_OFFSET = 2;
  MaterialItem::MaterialItem(wxWindow *parent, wxColour mcolour, wxString mname, std::string filament_id)
     : wxPanel(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize)
  {
-    m_arraw_bitmap_gray  = ScalableBitmap(this, "drop_down2", FromDIP(8));
+    m_arraw_bitmap_gray  = ScalableBitmap(this, "drop_down2", 8); // ORCA ScalableBitmap applies DPI itself
     m_arraw_bitmap_white =  ScalableBitmap(this, "topbar_dropdown", 12);
     m_transparent_mitem          = ScalableBitmap(this, "transparent_material_up", 20);
     m_filament_wheel_transparent = ScalableBitmap(this,   "filament_transparent", 25);//wxGetApp().dark_mode() ? "filament_dark_transparent"
@@ -119,6 +119,9 @@ void MaterialItem::msw_rescale() {
     m_arraw_bitmap_white.msw_rescale();
     m_transparent_mitem.msw_rescale();
     m_ams_wheel_mitem.msw_rescale();
+    m_filament_wheel_transparent.msw_rescale(); // ORCA
+    m_ams_not_match.msw_rescale();              // ORCA
+    m_rack_nozzle_bitmap.msw_rescale();         // ORCA
 }
 
 void MaterialItem::allow_paint_dropdown(bool flag) {
@@ -243,6 +246,7 @@ void MaterialItem::render(wxDC &dc)
 #ifdef __WXMSW__
     wxSize     size = GetSize();
     wxMemoryDC memdc;
+    memdc.GetImpl()->SetWindow(this); // ORCA GDI+ then sizes fonts for this window's DPI, not the system DPI
     wxBitmap   bmp(size.x, size.y);
     memdc.SelectObject(bmp);
     memdc.Blit({0, 0}, size, &dc, {0, 0});
@@ -2048,9 +2052,12 @@ MappingContainer::MappingContainer(wxWindow *parent, const wxString &ams_type, i
     }
     else
     {
-        ams_mapping_item_container = create_scaled_bitmap("ams_mapping_container_4", this, 82);
-        SetMinSize(wxSize(FromDIP(230), FromDIP(82)));
-        SetMaxSize(wxSize(FromDIP(230), FromDIP(82)));
+        // Units with more than 4 slots (AMS-3P: 7) get a wider, hand-drawn frame (see doRender).
+        if (slots_num <= 4)
+            ams_mapping_item_container = create_scaled_bitmap("ams_mapping_container_4", this, 82);
+        const int width = slots_num > 4 ? slots_num * 54 + 20 : 230;
+        SetMinSize(wxSize(FromDIP(width), FromDIP(82)));
+        SetMaxSize(wxSize(FromDIP(width), FromDIP(82)));
     }
 }
 
@@ -2099,10 +2106,20 @@ void MappingContainer::render(wxDC& dc)
 
 void MappingContainer::doRender(wxDC& dc)
 {
-    dc.DrawBitmap(ams_mapping_item_container, 0, 0);
+    const wxSize size = GetSize();
+    if (m_slots_num > 4) {
+        // Same frame as ams_mapping_container_4.svg: grey border, grey label strip at the bottom.
+        const double radius = FromDIP(3);
+        dc.SetPen(*wxTRANSPARENT_PEN);
+        dc.SetBrush(wxBrush(wxColour("#AAAAAA")));
+        dc.DrawRoundedRectangle(0, 0, size.x, size.y, radius);
+        dc.SetBrush(wxBrush(GetBackgroundColour()));
+        dc.DrawRoundedRectangle(FromDIP(1), FromDIP(1), size.x - 2 * FromDIP(1), FromDIP(65) - FromDIP(1), radius);
+    } else {
+        dc.DrawBitmap(ams_mapping_item_container, 0, 0);
+    }
 
     dc.SetFont(::Label::Head_11);
-    auto size   = GetSize();
     auto extent = dc.GetTextExtent(m_ams_type);
     dc.SetTextForeground(wxColour("#F1F1F1"));
     dc.DrawText(m_ams_type, FromDIP(10), size.GetHeight() - extent.GetHeight());
